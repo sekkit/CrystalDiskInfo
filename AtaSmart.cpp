@@ -35,6 +35,236 @@
 #define safeVirtualFree(h,b,c) { if( h != NULL ) { ::VirtualFree(h, b, c); h = NULL; } }
 #endif
 
+static CString ScsiAsciiToCString(const BYTE* data, DWORD length)
+{
+	CStringA text;
+	for(DWORD i = 0; i < length; i++)
+	{
+		BYTE ch = data[i];
+		text += (0x20 <= ch && ch <= 0x7E) ? (CHAR)ch : ' ';
+	}
+
+	CString result(text.GetString());
+	result.TrimLeft();
+	result.TrimRight();
+	return result;
+}
+
+static DWORD ScsiReadBe32(const BYTE* data)
+{
+	return ((DWORD)data[0] << 24) | ((DWORD)data[1] << 16) | ((DWORD)data[2] << 8) | (DWORD)data[3];
+}
+
+static ULONGLONG ScsiReadBe64(const BYTE* data)
+{
+	ULONGLONG value = 0;
+	for(int i = 0; i < 8; i++)
+	{
+		value = (value << 8) | data[i];
+	}
+	return value;
+}
+
+static ULONGLONG ScsiReadBeValue(const BYTE* data, BYTE length)
+{
+	if(data == NULL || length == 0 || length > 8)
+	{
+		return 0;
+	}
+
+	ULONGLONG value = 0;
+	for(BYTE i = 0; i < length; i++)
+	{
+		value = (value << 8) | data[i];
+	}
+	return value;
+}
+
+static INT ScsiBlocksToGiB(ULONGLONG blocks, DWORD blockLength)
+{
+	if(blockLength == 0)
+	{
+		return 0;
+	}
+
+	const ULONGLONG bytesPerGiB = 1024ULL * 1024 * 1024;
+	ULONGLONG wholeBlocks = blocks / bytesPerGiB;
+	if(wholeBlocks > (ULONGLONG)INT_MAX / blockLength)
+	{
+		return INT_MAX;
+	}
+
+	ULONGLONG value = wholeBlocks * blockLength;
+	value += ((blocks % bytesPerGiB) * blockLength) / bytesPerGiB;
+	return (value > INT_MAX) ? INT_MAX : (INT)value;
+}
+
+static INT ScsiBytesToGiB(ULONGLONG bytes)
+{
+	ULONGLONG value = bytes / 1024 / 1024 / 1024;
+	return (value > INT_MAX) ? INT_MAX : (INT)value;
+}
+
+static void ScsiSetSmartAttribute(CAtaSmart::ATA_SMART_INFO* asi, BYTE id, ULONGLONG rawValue, BYTE currentValue = 100, BYTE worstValue = 100)
+{
+	if(asi == NULL || id == 0)
+	{
+		return;
+	}
+
+	DWORD index = asi->AttributeCount;
+	for(DWORD i = 0; i < asi->AttributeCount; i++)
+	{
+		if(asi->Attribute[i].Id == id)
+		{
+			index = i;
+			break;
+		}
+	}
+	if(index >= CAtaSmart::MAX_ATTRIBUTE)
+	{
+		return;
+	}
+
+	ZeroMemory(&(asi->Attribute[index]), sizeof(SMART_ATTRIBUTE));
+	ZeroMemory(&(asi->Threshold[index]), sizeof(SMART_THRESHOLD));
+	asi->Attribute[index].Id = id;
+	asi->Attribute[index].CurrentValue = currentValue;
+	asi->Attribute[index].WorstValue = worstValue;
+	asi->Threshold[index].Id = id;
+	for(int i = 0; i < 6; i++)
+	{
+		asi->Attribute[index].RawValue[i] = (BYTE)(rawValue >> (i * 8));
+	}
+	if(index == asi->AttributeCount)
+	{
+		asi->AttributeCount++;
+	}
+}
+
+static CString ScsiVersionToCString(BYTE version)
+{
+	switch(version)
+	{
+	case 0x03: return _T("SPC");
+	case 0x04: return _T("SPC-2");
+	case 0x05: return _T("SPC-3");
+	case 0x06: return _T("SPC-4");
+	case 0x07: return _T("SPC-5");
+	case 0x08: return _T("SPC-6");
+	default: return _T("");
+	}
+}
+
+static CString ScsiSasLinkRateToCString(BYTE linkRate)
+{
+	switch(linkRate & 0x0F)
+	{
+	case 0x08: return _T("SAS 1.5 Gb/s");
+	case 0x09: return _T("SAS 3.0 Gb/s");
+	case 0x0A: return _T("SAS 6.0 Gb/s");
+	case 0x0B: return _T("SAS 12.0 Gb/s");
+	case 0x0C: return _T("SAS 22.5 Gb/s");
+	default: return _T("SAS");
+	}
+}
+
+static BOOL ScsiLogSenseParameter(const BYTE* data, DWORD dataSize, WORD parameterCode, const BYTE** parameterData, BYTE* parameterLength)
+{
+	if(data == NULL || parameterData == NULL || parameterLength == NULL || dataSize < 4)
+	{
+		return FALSE;
+	}
+
+	DWORD pageLength = ((DWORD)data[2] << 8) | data[3];
+	DWORD end = 4 + pageLength;
+	if(end > dataSize)
+	{
+		end = dataSize;
+	}
+
+	for(DWORD offset = 4; offset + 4 <= end;)
+	{
+		WORD currentCode = (WORD)(((WORD)data[offset] << 8) | data[offset + 1]);
+		BYTE currentLength = data[offset + 3];
+		if(offset + 4 + currentLength > end)
+		{
+			return FALSE;
+		}
+		if(currentCode == parameterCode)
+		{
+			*parameterData = data + offset + 4;
+			*parameterLength = currentLength;
+			return TRUE;
+		}
+		offset += 4 + currentLength;
+	}
+
+	return FALSE;
+}
+
+static BOOL ScsiFindSasLinkRate(const BYTE* data, DWORD dataSize, BYTE* linkRate)
+{
+	if(data == NULL || linkRate == NULL || dataSize < 4)
+	{
+		return FALSE;
+	}
+
+	DWORD pageLength = ((DWORD)data[2] << 8) | data[3];
+	DWORD end = 4 + pageLength;
+	if(end > dataSize)
+	{
+		end = dataSize;
+	}
+
+	BOOL sasFound = FALSE;
+	BOOL ambiguousRate = FALSE;
+	BYTE selectedRate = 0;
+	for(DWORD offset = 4; offset + 4 <= end;)
+	{
+		BYTE parameterLength = data[offset + 3];
+		if(offset + 4 + parameterLength > end)
+		{
+			return FALSE;
+		}
+
+		const BYTE* parameter = data + offset + 4;
+		if(parameterLength >= 4 && (parameter[0] & 0x0F) == 0x06)
+		{
+			sasFound = TRUE;
+			BYTE phyCount = parameter[3];
+			DWORD descriptorOffset = 4;
+			for(BYTE phy = 0; phy < phyCount && descriptorOffset + 6 <= parameterLength; phy++)
+			{
+				BYTE additionalLength = parameter[descriptorOffset + 3];
+				DWORD descriptorLength = (additionalLength == 0) ? 48 : 4 + additionalLength;
+				if(descriptorLength < 6 || descriptorOffset + descriptorLength > parameterLength)
+				{
+					break;
+				}
+
+				BYTE currentRate = parameter[descriptorOffset + 5] & 0x0F;
+				if(currentRate >= 0x08 && currentRate <= 0x0C)
+				{
+					if(selectedRate == 0)
+					{
+						selectedRate = currentRate;
+					}
+					else if(currentRate != selectedRate)
+					{
+						ambiguousRate = TRUE;
+					}
+				}
+				descriptorOffset += descriptorLength;
+			}
+		}
+		offset += 4 + parameterLength;
+	}
+
+	*linkRate = ambiguousRate ? 0 : selectedRate;
+	return sasFound;
+}
+
 CAtaSmart::CAtaSmart()
 {
 	m_bAtaPassThrough = FALSE;
@@ -296,6 +526,20 @@ DWORD CAtaSmart::UpdateSmartInfo(DWORD i)
 			}
 			vars[i].DiskStatus = CheckDiskStatus(i);
 			break;
+		case CMD_TYPE_SCSI_NATIVE:
+		{
+			DWORD previousDiskStatus = vars[i].DiskStatus;
+			if(! UpdateSmartInfoScsiNative(&(vars[i])))
+			{
+				return SMART_STATUS_NO_CHANGE;
+			}
+			vars[i].DiskStatus = CheckDiskStatus(i);
+			if(previousDiskStatus != vars[i].DiskStatus)
+			{
+				return SMART_STATUS_MAJOR_CHANGE;
+			}
+			break;
+		}
 #if ! defined(_M_ARM) && ! defined(_M_ARM64)
 		case CMD_TYPE_AMD_RC2:// +AMD_RC2
 			if (!GetSmartDataAMD_RC2(vars[i].ScsiBus, &(vars[i])))
@@ -1961,6 +2205,11 @@ VOID CAtaSmart::Init(BOOL useWmi, BOOL advancedDiskSearch, PBOOL flagChangeDisk,
 								DebugPrint(_T("OK:Check Model Name"));
 							}
 						}
+						else if(flagTarget && !flagNVMe && !flagUasp && interfaceTypeWmi.Find(_T("SCSI")) >= 0)
+						{
+							DebugPrint(_T("AddDiskScsiNative - WMI fallback"));
+							AddDiskScsiNative(physicalDriveId, scsiPort, scsiTargetId, scsiBus, pnpDeviceId);
+						}
 					}
 				}
 				catch(...)
@@ -2126,6 +2375,8 @@ VOID CAtaSmart::Init(BOOL useWmi, BOOL advancedDiskSearch, PBOOL flagChangeDisk,
 		STORAGE_DEVICE_DESCRIPTOR*	pDescriptor = NULL;
 		STORAGE_PROPERTY_QUERY		sQuery = {};
 		CString model, firmware;
+		BOOL flagScsiNativeCandidate = FALSE;
+		CString scsiNativeInterface = _T("SCSI");
 
 		if(pcbData == NULL)
 		{
@@ -2152,6 +2403,18 @@ VOID CAtaSmart::Init(BOOL useWmi, BOOL advancedDiskSearch, PBOOL flagChangeDisk,
 		if(pDescriptor->ProductRevisionOffset)
 		{
 			firmware	= (char*)pDescriptor + pDescriptor->ProductRevisionOffset;
+		}
+		if(pDescriptor->BusType == BusTypeScsi || pDescriptor->BusType == 10/*BusTypeSas*/ || pDescriptor->BusType == 8/*BusTypeRAID*/)
+		{
+			flagScsiNativeCandidate = TRUE;
+			if(pDescriptor->BusType == 10/*BusTypeSas*/)
+			{
+				scsiNativeInterface = _T("SAS");
+			}
+			else if(pDescriptor->BusType == 8/*BusTypeRAID*/)
+			{
+				scsiNativeInterface = _T("RAID");
+			}
 		}
 		// [2019/10/28] Workaround for NVMe SSD on MS Storage Space
 #ifdef _WIN64
@@ -2244,6 +2507,11 @@ VOID CAtaSmart::Init(BOOL useWmi, BOOL advancedDiskSearch, PBOOL flagChangeDisk,
 				vars[index].Interface = cstr;
 			}
 		}
+		else if(flagScsiNativeCandidate)
+		{
+			DebugPrint(_T("AddDiskScsiNative - PhysicalDrive fallback"));
+			AddDiskScsiNative(i, -1, -1, -1, _T(""), scsiNativeInterface);
+		}
 	}
 
 	DebugPrint(_T("OK:GetDiskInfo - PhysicalDrive"));
@@ -2324,6 +2592,10 @@ VOID CAtaSmart::Init(BOOL useWmi, BOOL advancedDiskSearch, PBOOL flagChangeDisk,
 						vars[index].Model = vars[index].ModelReverse;
 						vars[index].ModelSerial = GetModelSerial(vars[index].Model, vars[index].SerialNumber);
 					}
+				}
+				else
+				{
+					AddDiskScsiNative(-1, i, j, -1);
 				}
 			}
 		}
@@ -2457,7 +2729,7 @@ VOID CAtaSmart::Init(BOOL useWmi, BOOL advancedDiskSearch, PBOOL flagChangeDisk,
 		{
 			for(int i = count - 1; i >= 0; i--)
 			{
-				if(vars[i].AttributeCount == 0)
+				if(vars[i].AttributeCount == 0 && vars[i].CommandType != CMD_TYPE_SCSI_NATIVE)
 				{
 					vars.RemoveAt(i);
 				}
@@ -3807,6 +4079,627 @@ BOOL CAtaSmart::AddDisk(INT physicalDriveId, INT scsiPort, INT scsiTargetId, INT
 	vars.Add(asi);
 
 	return TRUE;
+}
+
+BOOL CAtaSmart::SendScsiCommand(HANDLE hIoCtrl, BYTE pathId, BYTE targetId, BYTE lun, const BYTE* cdb, BYTE cdbLength, BYTE dataIn, PBYTE data, DWORD dataSize, DWORD* transferredLength)
+{
+	if(transferredLength != NULL)
+	{
+		*transferredLength = 0;
+	}
+	if(hIoCtrl == NULL || hIoCtrl == INVALID_HANDLE_VALUE || cdb == NULL || cdbLength == 0 || cdbLength > 16)
+	{
+		return FALSE;
+	}
+	SCSI_PASS_THROUGH_WITH_BUFFERS sptwb = {};
+	if(dataSize > sizeof(sptwb.DataBuf))
+	{
+		return FALSE;
+	}
+	sptwb.Spt.Length = sizeof(SCSI_PASS_THROUGH);
+	sptwb.Spt.PathId = pathId;
+	sptwb.Spt.TargetId = targetId;
+	sptwb.Spt.Lun = lun;
+	sptwb.Spt.CdbLength = cdbLength;
+	sptwb.Spt.SenseInfoLength = sizeof(sptwb.SenseBuf);
+	sptwb.Spt.DataIn = dataIn;
+	sptwb.Spt.DataTransferLength = dataSize;
+	sptwb.Spt.TimeOutValue = 5;
+	sptwb.Spt.DataBufferOffset = offsetof(SCSI_PASS_THROUGH_WITH_BUFFERS, DataBuf);
+	sptwb.Spt.SenseInfoOffset = offsetof(SCSI_PASS_THROUGH_WITH_BUFFERS, SenseBuf);
+	memcpy_s(sptwb.Spt.Cdb, sizeof(sptwb.Spt.Cdb), cdb, cdbLength);
+	if(dataIn == SCSI_IOCTL_DATA_OUT && data != NULL && dataSize > 0)
+	{
+		memcpy_s(sptwb.DataBuf, sizeof(sptwb.DataBuf), data, dataSize);
+	}
+
+	DWORD returned = 0;
+	DWORD length = offsetof(SCSI_PASS_THROUGH_WITH_BUFFERS, DataBuf) + dataSize;
+	BOOL result = ::DeviceIoControl(hIoCtrl, IOCTL_SCSI_PASS_THROUGH, &sptwb, length, &sptwb, length, &returned, NULL);
+	if(result == FALSE || sptwb.Spt.ScsiStatus != 0)
+	{
+		return FALSE;
+	}
+
+	if(dataIn == SCSI_IOCTL_DATA_IN && data != NULL && dataSize > 0)
+	{
+		DWORD copyLength = (sptwb.Spt.DataTransferLength < dataSize) ? sptwb.Spt.DataTransferLength : dataSize;
+		ZeroMemory(data, dataSize);
+		memcpy_s(data, dataSize, sptwb.DataBuf, copyLength);
+		if(transferredLength != NULL)
+		{
+			*transferredLength = copyLength;
+		}
+	}
+
+	return TRUE;
+}
+
+BOOL CAtaSmart::ReadScsiLogSense(HANDLE hIoCtrl, BYTE pathId, BYTE targetId, BYTE lun, BYTE pageCode, BYTE subpageCode, PBYTE data, DWORD dataSize)
+{
+	if(data == NULL || dataSize < 4 || dataSize > 0xFFFF)
+	{
+		return FALSE;
+	}
+
+	ZeroMemory(data, dataSize);
+	BYTE cdb[10] = {};
+	cdb[0] = 0x4D;
+	cdb[2] = 0x40 | (pageCode & 0x3F);
+	cdb[3] = subpageCode;
+	cdb[7] = (BYTE)(dataSize >> 8);
+	cdb[8] = (BYTE)dataSize;
+	DWORD transferredLength = 0;
+	if(! SendScsiCommand(hIoCtrl, pathId, targetId, lun, cdb, 10, SCSI_IOCTL_DATA_IN, data, dataSize, &transferredLength)
+	|| transferredLength < 4
+	|| (data[0] & 0x3F) != (pageCode & 0x3F)
+	|| (subpageCode != 0 && (data[0] & 0x40) == 0)
+	|| ((data[0] & 0x40) != 0 && data[1] != subpageCode))
+	{
+		return FALSE;
+	}
+
+	DWORD pageLength = ((DWORD)data[2] << 8) | data[3];
+	return pageLength <= transferredLength - 4 || transferredLength == dataSize;
+}
+
+BOOL CAtaSmart::ReadScsiNativeInfo(HANDLE hIoCtrl, BYTE pathId, BYTE targetId, BYTE lun, ATA_SMART_INFO* asi)
+{
+	if(asi == NULL)
+	{
+		return FALSE;
+	}
+
+	ATA_SMART_INFO* output = asi;
+	ATA_SMART_INFO updated = *asi;
+	asi = &updated;
+
+	BYTE data[4096] = {};
+	BYTE cdb[16] = {};
+	DWORD transferredLength = 0;
+
+	cdb[0] = 0x12;
+	cdb[4] = 96;
+	if(! SendScsiCommand(hIoCtrl, pathId, targetId, lun, cdb, 6, SCSI_IOCTL_DATA_IN, data, 96, &transferredLength)
+	|| transferredLength < 36)
+	{
+		return FALSE;
+	}
+
+	BYTE peripheralType = data[0] & 0x1F;
+	if(peripheralType != 0x00)
+	{
+		return FALSE;
+	}
+
+	CString vendor = ScsiAsciiToCString(data + 8, 8);
+	CString product = ScsiAsciiToCString(data + 16, 16);
+	CString model = vendor;
+	if(! product.IsEmpty())
+	{
+		if(! model.IsEmpty())
+		{
+			model += _T(" ");
+		}
+		model += product;
+	}
+	model.TrimLeft();
+	model.TrimRight();
+	if(model.IsEmpty())
+	{
+		return FALSE;
+	}
+
+	asi->SerialNumber = _T("");
+	asi->NumberOfSectors = 0;
+	asi->TotalDiskSize = 0;
+	asi->LogicalSectorSize = 0;
+	asi->PhysicalSectorSize = 0;
+	asi->NominalMediaRotationRate = 0;
+	asi->DeviceNominalFormFactor = _T("");
+	asi->IsSsd = FALSE;
+	asi->IsTrimSupported = FALSE;
+	asi->IsVolatileWriteCachePresent = FALSE;
+	asi->CurrentTransferMode = _T("");
+	asi->MaxTransferMode = _T("");
+	asi->Temperature = -1000;
+	asi->DetectedPowerOnHours = -1;
+	asi->MeasuredPowerOnHours = -1;
+	asi->PowerOnRawValue = -1;
+	asi->PowerOnCount = 0;
+	asi->Life = -1;
+	asi->HostReads = -1;
+	asi->HostWrites = -1;
+	asi->FlagScsiStartStopCount = FALSE;
+	asi->FlagScsiReadProcessed = FALSE;
+	asi->FlagScsiWriteProcessed = FALSE;
+	asi->DiskStatus = DISK_STATUS_UNKNOWN;
+	asi->IsSmartSupported = FALSE;
+	asi->IsSmartEnabled = FALSE;
+	asi->IsSmartCorrect = FALSE;
+
+	asi->Model = model;
+	asi->FirmwareRev = ScsiAsciiToCString(data + 32, 4);
+	asi->MajorVersion = ScsiVersionToCString(data[2]);
+	asi->MinorVersion = _T("");
+
+	ZeroMemory(data, sizeof(data));
+	ZeroMemory(cdb, sizeof(cdb));
+	cdb[0] = 0x12;
+	cdb[1] = 0x01;
+	cdb[2] = 0x80;
+	cdb[4] = 0xFC;
+	transferredLength = 0;
+	if(SendScsiCommand(hIoCtrl, pathId, targetId, lun, cdb, 6, SCSI_IOCTL_DATA_IN, data, 0xFC, &transferredLength)
+	&& transferredLength >= 4 && data[1] == 0x80)
+	{
+		DWORD serialLength = ((DWORD)data[2] << 8) | data[3];
+		if(serialLength > 0 && serialLength + 4 <= transferredLength)
+		{
+			asi->SerialNumber = ScsiAsciiToCString(data + 4, serialLength);
+		}
+	}
+
+	ZeroMemory(data, sizeof(data));
+	ZeroMemory(cdb, sizeof(cdb));
+	cdb[0] = 0x9E;
+	cdb[1] = 0x10;
+	cdb[13] = 32;
+	transferredLength = 0;
+	if(SendScsiCommand(hIoCtrl, pathId, targetId, lun, cdb, 16, SCSI_IOCTL_DATA_IN, data, 32, &transferredLength)
+	&& transferredLength >= 14)
+	{
+		ULONGLONG lastBlock = ScsiReadBe64(data);
+		DWORD blockLength = ScsiReadBe32(data + 8);
+		if(blockLength > 0)
+		{
+			asi->NumberOfSectors = lastBlock + 1;
+			asi->LogicalSectorSize = blockLength;
+			BYTE logicalBlocksPerPhysical = data[13] & 0x0F;
+			if(logicalBlocksPerPhysical > 0 && logicalBlocksPerPhysical < 16
+			&& blockLength <= (MAXDWORD >> logicalBlocksPerPhysical))
+			{
+				asi->PhysicalSectorSize = blockLength << logicalBlocksPerPhysical;
+			}
+			asi->TotalDiskSize = (DWORD)(((lastBlock + 1) * blockLength) / 1000 / 1000);
+		}
+	}
+	else
+	{
+		ZeroMemory(data, sizeof(data));
+		ZeroMemory(cdb, sizeof(cdb));
+		cdb[0] = 0x25;
+		transferredLength = 0;
+		if(SendScsiCommand(hIoCtrl, pathId, targetId, lun, cdb, 10, SCSI_IOCTL_DATA_IN, data, 8, &transferredLength)
+		&& transferredLength >= 8)
+		{
+			DWORD lastBlock = ScsiReadBe32(data);
+			DWORD blockLength = ScsiReadBe32(data + 4);
+			if(blockLength > 0 && lastBlock != 0xFFFFFFFF)
+			{
+				asi->NumberOfSectors = (ULONGLONG)lastBlock + 1;
+				asi->LogicalSectorSize = blockLength;
+				asi->TotalDiskSize = (DWORD)((((ULONGLONG)lastBlock + 1) * blockLength) / 1000 / 1000);
+			}
+		}
+	}
+
+	ZeroMemory(data, sizeof(data));
+	ZeroMemory(cdb, sizeof(cdb));
+	cdb[0] = 0x12;
+	cdb[1] = 0x01;
+	cdb[2] = 0xB2;
+	cdb[4] = 8;
+	transferredLength = 0;
+	if(SendScsiCommand(hIoCtrl, pathId, targetId, lun, cdb, 6, SCSI_IOCTL_DATA_IN, data, 8, &transferredLength)
+	&& transferredLength >= 8 && data[1] == 0xB2
+	&& (((DWORD)data[2] << 8) | data[3]) >= 4
+	&& 4 + (((DWORD)data[2] << 8) | data[3]) <= transferredLength)
+	{
+		asi->IsTrimSupported = (data[5] & 0x80) != 0;
+	}
+
+	ZeroMemory(data, sizeof(data));
+	ZeroMemory(cdb, sizeof(cdb));
+	cdb[0] = 0x12;
+	cdb[1] = 0x01;
+	cdb[2] = 0xB1;
+	cdb[4] = 64;
+	transferredLength = 0;
+	if(SendScsiCommand(hIoCtrl, pathId, targetId, lun, cdb, 6, SCSI_IOCTL_DATA_IN, data, 64, &transferredLength)
+	&& transferredLength >= 8 && data[1] == 0xB1
+	&& (((DWORD)data[2] << 8) | data[3]) >= 4
+	&& 4 + (((DWORD)data[2] << 8) | data[3]) <= transferredLength)
+	{
+		WORD rotationRate = (WORD)(((WORD)data[4] << 8) | data[5]);
+		if(rotationRate == 1)
+		{
+			asi->NominalMediaRotationRate = 1;
+			asi->IsSsd = TRUE;
+		}
+		else if(rotationRate >= 0x0401 && rotationRate < 0xFFFF)
+		{
+			asi->NominalMediaRotationRate = rotationRate;
+			asi->IsSsd = FALSE;
+		}
+
+		BYTE formFactor = data[7] & 0x0F;
+		if(formFactor > 0 && formFactor < _countof(deviceFormFactorString))
+		{
+			asi->DeviceNominalFormFactor = deviceFormFactorString[formFactor];
+		}
+	}
+
+	ZeroMemory(data, sizeof(data));
+	ZeroMemory(cdb, sizeof(cdb));
+	cdb[0] = 0x1A;
+	cdb[2] = 0x08;
+	cdb[4] = 64;
+	transferredLength = 0;
+	if(SendScsiCommand(hIoCtrl, pathId, targetId, lun, cdb, 6, SCSI_IOCTL_DATA_IN, data, 64, &transferredLength)
+	&& transferredLength >= 4)
+	{
+		DWORD pageOffset = 4 + data[3];
+		if(pageOffset + 3 < transferredLength && (data[pageOffset] & 0x3F) == 0x08)
+		{
+			asi->IsVolatileWriteCachePresent = (data[pageOffset + 2] & 0x04) != 0;
+		}
+	}
+
+	asi->AttributeCount = 0;
+	for(int i = 0; i < MAX_ATTRIBUTE; i++)
+	{
+		ZeroMemory(&(asi->Attribute[i]), sizeof(SMART_ATTRIBUTE));
+		ZeroMemory(&(asi->Threshold[i]), sizeof(SMART_THRESHOLD));
+	}
+
+	if(ReadScsiLogSense(hIoCtrl, pathId, targetId, lun, 0x18, 0x00, data, sizeof(data)))
+	{
+		BYTE linkRate = 0;
+		if(ScsiFindSasLinkRate(data, sizeof(data), &linkRate))
+		{
+			asi->Interface = _T("SAS");
+			asi->CurrentTransferMode = ScsiSasLinkRateToCString(linkRate);
+			asi->MaxTransferMode = _T("----");
+		}
+	}
+
+	if(ReadScsiLogSense(hIoCtrl, pathId, targetId, lun, 0x0D, 0x00, data, sizeof(data)))
+	{
+		const BYTE* parameter = NULL;
+		BYTE parameterLength = 0;
+		if(ScsiLogSenseParameter(data, sizeof(data), 0x0000, &parameter, &parameterLength) && parameterLength >= 2 && parameter[1] != 0xFF)
+		{
+			asi->Temperature = parameter[1];
+			asi->IsSmartSupported = TRUE;
+			asi->IsSmartEnabled = TRUE;
+			asi->IsSmartCorrect = TRUE;
+			ScsiSetSmartAttribute(asi, 0xC2, asi->Temperature);
+		}
+	}
+
+	if(ReadScsiLogSense(hIoCtrl, pathId, targetId, lun, 0x2F, 0x00, data, sizeof(data)))
+	{
+		const BYTE* parameter = NULL;
+		BYTE parameterLength = 0;
+		if(ScsiLogSenseParameter(data, sizeof(data), 0x0000, &parameter, &parameterLength) && parameterLength >= 2)
+		{
+			asi->IsSmartSupported = TRUE;
+			asi->IsSmartEnabled = TRUE;
+			asi->IsSmartCorrect = TRUE;
+			asi->DiskStatus = (parameter[0] == 0x00 && parameter[1] == 0x00) ? DISK_STATUS_GOOD : DISK_STATUS_CAUTION;
+		}
+	}
+
+	if(ReadScsiLogSense(hIoCtrl, pathId, targetId, lun, 0x11, 0x00, data, sizeof(data)))
+	{
+		const BYTE* parameter = NULL;
+		BYTE parameterLength = 0;
+		if(ScsiLogSenseParameter(data, sizeof(data), 0x0001, &parameter, &parameterLength) && parameterLength == 4)
+		{
+			BYTE percentageUsed = parameter[3];
+			asi->Life = (percentageUsed >= 100) ? 0 : 100 - percentageUsed;
+			asi->IsSmartSupported = TRUE;
+			asi->IsSmartEnabled = TRUE;
+			asi->IsSmartCorrect = TRUE;
+		}
+	}
+
+	if(ReadScsiLogSense(hIoCtrl, pathId, targetId, lun, 0x0E, 0x00, data, sizeof(data)))
+	{
+		const BYTE* parameter = NULL;
+		BYTE parameterLength = 0;
+		if(ScsiLogSenseParameter(data, sizeof(data), 0x0004, &parameter, &parameterLength) && parameterLength == 4)
+		{
+			ULONGLONG startStopCount = ScsiReadBeValue(parameter, parameterLength);
+			asi->PowerOnCount = (startStopCount > MAXDWORD) ? MAXDWORD : (DWORD)startStopCount;
+			asi->FlagScsiStartStopCount = TRUE;
+			ScsiSetSmartAttribute(asi, 0x04, startStopCount);
+		}
+	}
+
+	if(ReadScsiLogSense(hIoCtrl, pathId, targetId, lun, 0x15, 0x00, data, sizeof(data)))
+	{
+		const BYTE* parameter = NULL;
+		BYTE parameterLength = 0;
+		if(ScsiLogSenseParameter(data, sizeof(data), 0x0000, &parameter, &parameterLength) && parameterLength == 12)
+		{
+			ULONGLONG powerOnMinutes = ScsiReadBe32(parameter);
+			ULONGLONG powerOnHours = powerOnMinutes / 60;
+			INT hours = (powerOnHours > INT_MAX) ? INT_MAX : (INT)powerOnHours;
+			asi->DetectedPowerOnHours = hours;
+			asi->MeasuredPowerOnHours = hours;
+			asi->DetectedTimeUnitType = POWER_ON_HOURS;
+			asi->MeasuredTimeUnitType = POWER_ON_HOURS;
+			asi->PowerOnRawValue = hours;
+			ScsiSetSmartAttribute(asi, 0x09, hours);
+		}
+	}
+
+	if(asi->LogicalSectorSize > 0 && ReadScsiLogSense(hIoCtrl, pathId, targetId, lun, 0x19, 0x00, data, sizeof(data)))
+	{
+		const BYTE* parameter = NULL;
+		BYTE parameterLength = 0;
+		if(ScsiLogSenseParameter(data, sizeof(data), 0x0001, &parameter, &parameterLength) && parameterLength == 0x40)
+		{
+			asi->HostWrites = ScsiBlocksToGiB(ScsiReadBe64(parameter + 16), asi->LogicalSectorSize);
+			asi->HostReads = ScsiBlocksToGiB(ScsiReadBe64(parameter + 24), asi->LogicalSectorSize);
+			asi->HostReadsWritesUnit = HOST_READS_WRITES_GB;
+		}
+	}
+
+	const BYTE processedPages[] = {0x03, 0x02};
+	for(int pageIndex = 0; pageIndex < _countof(processedPages); pageIndex++)
+	{
+		BOOL isRead = processedPages[pageIndex] == 0x03;
+		if((isRead && asi->HostReads >= 0) || (! isRead && asi->HostWrites >= 0)
+		|| ! ReadScsiLogSense(hIoCtrl, pathId, targetId, lun, processedPages[pageIndex], 0x00, data, sizeof(data)))
+		{
+			continue;
+		}
+
+		const BYTE* parameter = NULL;
+		BYTE parameterLength = 0;
+		if(ScsiLogSenseParameter(data, sizeof(data), 0x0005, &parameter, &parameterLength)
+		&& parameterLength > 0 && parameterLength <= 8)
+		{
+			INT processedGiB = ScsiBytesToGiB(ScsiReadBeValue(parameter, parameterLength));
+			asi->HostReadsWritesUnit = HOST_READS_WRITES_GB;
+			if(isRead)
+			{
+				asi->HostReads = processedGiB;
+				asi->FlagScsiReadProcessed = TRUE;
+			}
+			else
+			{
+				asi->HostWrites = processedGiB;
+				asi->FlagScsiWriteProcessed = TRUE;
+			}
+		}
+	}
+
+	if(ReadScsiLogSense(hIoCtrl, pathId, targetId, lun, 0x15, 0x01, data, sizeof(data)))
+	{
+		const BYTE* parameter = NULL;
+		BYTE parameterLength = 0;
+		if(ScsiLogSenseParameter(data, sizeof(data), 0x0000, &parameter, &parameterLength) && parameterLength > 0 && parameterLength <= 8)
+		{
+			ScsiSetSmartAttribute(asi, 0xC5, ScsiReadBeValue(parameter, parameterLength));
+		}
+	}
+
+	asi->ModelSerial = GetModelSerial(asi->Model, asi->SerialNumber);
+	*output = *asi;
+	return TRUE;
+}
+
+BOOL CAtaSmart::AddDiskScsiNative(INT physicalDriveId, INT scsiPort, INT scsiTargetId, INT scsiBus, CString pnpDeviceId, CString interfaceName)
+{
+	if(vars.GetCount() >= MAX_DISK)
+	{
+		return FALSE;
+	}
+
+	for(int i = 0; i < vars.GetCount(); i++)
+	{
+		if(physicalDriveId >= 0 && vars[i].PhysicalDriveId == physicalDriveId)
+		{
+			return FALSE;
+		}
+		if(scsiPort >= 0 && scsiBus >= 0 && scsiTargetId >= 0
+		&& vars[i].ScsiPort == scsiPort && vars[i].ScsiBus == scsiBus && vars[i].ScsiTargetId == scsiTargetId)
+		{
+			return FALSE;
+		}
+	}
+
+	HANDLE hIoCtrl = INVALID_HANDLE_VALUE;
+	if(physicalDriveId >= 0)
+	{
+		hIoCtrl = GetIoCtrlHandle(physicalDriveId);
+	}
+	else if(scsiPort >= 0)
+	{
+		CString driveName;
+		driveName.Format(_T("\\\\.\\Scsi%d:"), scsiPort);
+		hIoCtrl = CreateFile(driveName, GENERIC_READ | GENERIC_WRITE,
+			FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0, NULL);
+	}
+
+	if(hIoCtrl == NULL || hIoCtrl == INVALID_HANDLE_VALUE)
+	{
+		return FALSE;
+	}
+
+	ATA_SMART_INFO asi = {};
+	asi.PhysicalDriveId = physicalDriveId;
+	asi.ScsiPort = scsiPort;
+	asi.ScsiTargetId = scsiTargetId;
+	asi.ScsiBus = scsiBus;
+	asi.CommandType = CMD_TYPE_SCSI_NATIVE;
+	asi.CommandTypeString = commandTypeString[CMD_TYPE_SCSI_NATIVE];
+	asi.InterfaceType = INTERFACE_TYPE_SCSI;
+	asi.Interface = interfaceName.IsEmpty() ? _T("SCSI") : interfaceName;
+	asi.PnpDeviceId = pnpDeviceId;
+	asi.SmartKeyName = _T("Smart");
+	asi.LogicalSectorSize = 0;
+	asi.PhysicalSectorSize = 0;
+	asi.Temperature = -1000;
+	asi.TemperatureMultiplier = 1.0;
+	asi.DetectedPowerOnHours = -1;
+	asi.MeasuredPowerOnHours = -1;
+	asi.PowerOnRawValue = -1;
+	asi.PowerOnStartRawValue = -1;
+	asi.Life = -1;
+	asi.HostReads = -1;
+	asi.HostWrites = -1;
+	asi.GBytesErased = -1;
+	asi.NandWrites = -1;
+	asi.WearLevelingCount = -1;
+	asi.DiskStatus = DISK_STATUS_UNKNOWN;
+	asi.IsThresholdCorrect = TRUE;
+
+	BYTE portNumber = 0;
+	BYTE pathId = (scsiBus >= 0) ? (BYTE)scsiBus : 0;
+	BYTE targetId = (scsiTargetId >= 0) ? (BYTE)scsiTargetId : 0;
+	BYTE lun = 0;
+	asi.ScsiBus = pathId;
+	asi.ScsiTargetId = targetId;
+	BOOL flagScsiAddress = FALSE;
+	if(physicalDriveId >= 0)
+	{
+		CString path;
+		path.Format(_T("\\\\.\\PhysicalDrive%d"), physicalDriveId);
+		if(GetScsiAddress(path, &portNumber, &pathId, &targetId, &lun))
+		{
+			flagScsiAddress = TRUE;
+			asi.ScsiPort = portNumber;
+			asi.ScsiBus = pathId;
+			asi.ScsiTargetId = targetId;
+		}
+	}
+	BOOL result = ReadScsiNativeInfo(hIoCtrl, pathId, targetId, lun, &asi);
+	if(! result && physicalDriveId >= 0 && flagScsiAddress)
+	{
+		safeCloseHandle(hIoCtrl);
+		CString driveName;
+		driveName.Format(_T("\\\\.\\Scsi%d:"), portNumber);
+		hIoCtrl = CreateFile(driveName, GENERIC_READ | GENERIC_WRITE,
+			FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0, NULL);
+		if(hIoCtrl != NULL && hIoCtrl != INVALID_HANDLE_VALUE)
+		{
+			result = ReadScsiNativeInfo(hIoCtrl, pathId, targetId, lun, &asi);
+		}
+		else
+		{
+			hIoCtrl = NULL;
+		}
+	}
+	if(! result)
+	{
+		safeCloseHandle(hIoCtrl);
+		return FALSE;
+	}
+	safeCloseHandle(hIoCtrl);
+
+	for(int i = 0; i < vars.GetCount(); i++)
+	{
+		if(asi.ScsiPort >= 0 && asi.ScsiBus >= 0 && asi.ScsiTargetId >= 0
+		&& vars[i].ScsiPort == asi.ScsiPort && vars[i].ScsiBus == asi.ScsiBus && vars[i].ScsiTargetId == asi.ScsiTargetId)
+		{
+			return FALSE;
+		}
+		if(! asi.SerialNumber.IsEmpty() && vars[i].SerialNumber.CompareNoCase(asi.SerialNumber) == 0)
+		{
+			return FALSE;
+		}
+	}
+
+	vars.Add(asi);
+	return TRUE;
+}
+
+BOOL CAtaSmart::UpdateSmartInfoScsiNative(ATA_SMART_INFO* asi)
+{
+	if(asi == NULL)
+	{
+		return FALSE;
+	}
+
+	HANDLE hIoCtrl = INVALID_HANDLE_VALUE;
+	if(asi->PhysicalDriveId >= 0)
+	{
+		hIoCtrl = GetIoCtrlHandle(asi->PhysicalDriveId);
+	}
+	else if(asi->ScsiPort >= 0)
+	{
+		CString driveName;
+		driveName.Format(_T("\\\\.\\Scsi%d:"), asi->ScsiPort);
+		hIoCtrl = CreateFile(driveName, GENERIC_READ | GENERIC_WRITE,
+			FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0, NULL);
+	}
+
+	if(hIoCtrl == NULL || hIoCtrl == INVALID_HANDLE_VALUE)
+	{
+		return FALSE;
+	}
+
+	BYTE portNumber = 0;
+	BYTE pathId = (asi->ScsiBus >= 0) ? (BYTE)asi->ScsiBus : 0;
+	BYTE targetId = (asi->ScsiTargetId >= 0) ? (BYTE)asi->ScsiTargetId : 0;
+	BYTE lun = 0;
+	BOOL flagScsiAddress = FALSE;
+	if(asi->PhysicalDriveId >= 0)
+	{
+		CString path;
+		path.Format(_T("\\\\.\\PhysicalDrive%d"), asi->PhysicalDriveId);
+		if(GetScsiAddress(path, &portNumber, &pathId, &targetId, &lun))
+		{
+			flagScsiAddress = TRUE;
+			asi->ScsiPort = portNumber;
+			asi->ScsiBus = pathId;
+			asi->ScsiTargetId = targetId;
+		}
+	}
+	BOOL result = ReadScsiNativeInfo(hIoCtrl, pathId, targetId, lun, asi);
+	if(! result && asi->PhysicalDriveId >= 0 && flagScsiAddress)
+	{
+		safeCloseHandle(hIoCtrl);
+		CString driveName;
+		driveName.Format(_T("\\\\.\\Scsi%d:"), portNumber);
+		hIoCtrl = CreateFile(driveName, GENERIC_READ | GENERIC_WRITE,
+			FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0, NULL);
+		if(hIoCtrl != NULL && hIoCtrl != INVALID_HANDLE_VALUE)
+		{
+			result = ReadScsiNativeInfo(hIoCtrl, pathId, targetId, lun, asi);
+		}
+		else
+		{
+			hIoCtrl = NULL;
+		}
+	}
+	safeCloseHandle(hIoCtrl);
+	return result;
 }
 
 
@@ -12524,6 +13417,11 @@ DWORD CAtaSmart::CheckDiskStatus(DWORD i)
 	if (vars.GetCount() == 0)
 	{
 		return DISK_STATUS_UNKNOWN;
+	}
+
+	if (vars[i].CommandType == CMD_TYPE_SCSI_NATIVE)
+	{
+		return vars[i].DiskStatus;
 	}
 
 	// NVMe

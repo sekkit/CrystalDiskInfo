@@ -48,6 +48,7 @@ static const TCHAR* commandTypeString[] =
 	_T("nt"), // NVMe Intel RST
 	_T("iv"), // NVMe Intel VROC
 	_T("mr"), // MegaRAID SAS
+	_T("sn"), // SCSI Native
 	_T("rc"), // +AMD RC2
 	_T("j5"), // JMS56X
 	_T("j3"), // JMB39X
@@ -365,6 +366,7 @@ public:
 		CMD_TYPE_NVME_INTEL_RST,
 		CMD_TYPE_NVME_INTEL_VROC,
 		CMD_TYPE_MEGARAID,
+		CMD_TYPE_SCSI_NATIVE,
 		CMD_TYPE_AMD_RC2,				// +AMD_RC2
 		CMD_TYPE_JMS56X,
 		CMD_TYPE_JMB39X,
@@ -1867,6 +1869,9 @@ public:
 //		double				Speed;
 		INT					HostWrites{};
 		INT					HostReads{};
+		BOOL				FlagScsiStartStopCount{};
+		BOOL				FlagScsiReadProcessed{};
+		BOOL				FlagScsiWriteProcessed{};
 		INT					GBytesErased{};
 		INT					NandWrites{};
 		INT					WearLevelingCount{};
@@ -2084,6 +2089,11 @@ protected:
 	BOOL GetSmartThresholdScsi(INT scsiPort, INT scsiTargetId, ATA_SMART_INFO* asi);
 	BOOL ControlSmartStatusScsi(INT scsiPort, INT scsiTargetId, BYTE command);
 	BOOL SendAtaCommandScsi(INT scsiPort, INT scsiTargetId, BYTE main, BYTE sub, BYTE param);
+	BOOL AddDiskScsiNative(INT physicalDriveId, INT scsiPort, INT scsiTargetId, INT scsiBus, CString pnpDeviceId = _T(""), CString interfaceName = _T("SCSI"));
+	BOOL UpdateSmartInfoScsiNative(ATA_SMART_INFO* asi);
+	BOOL ReadScsiNativeInfo(HANDLE hIoCtrl, BYTE pathId, BYTE targetId, BYTE lun, ATA_SMART_INFO* asi);
+	BOOL ReadScsiLogSense(HANDLE hIoCtrl, BYTE pathId, BYTE targetId, BYTE lun, BYTE pageCode, BYTE subpageCode, PBYTE data, DWORD dataSize);
+	BOOL SendScsiCommand(HANDLE hIoCtrl, BYTE pathId, BYTE targetId, BYTE lun, const BYTE* cdb, BYTE cdbLength, BYTE dataIn, PBYTE data, DWORD dataSize, DWORD* transferredLength = NULL);
 
 	BOOL DoIdentifyDeviceSat(INT physicalDriveId, BYTE target, IDENTIFY_DEVICE* identify, COMMAND_TYPE commandType);
 	BOOL GetSmartAttributeSat(INT physicalDriveId, BYTE target, ATA_SMART_INFO* asi);
